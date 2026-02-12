@@ -1,0 +1,517 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>US Data Center Analysis Map</title>
+  <style>
+    * {
+      margin: 0;
+      padding: 0;
+      box-sizing: border-box;
+    }
+
+    body {
+      background: #fff;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      padding: 2rem;
+    }
+
+    #map {
+      max-width: 1400px;
+      width: 100%;
+    }
+
+    .state {
+      stroke: none;
+    }
+
+    .state-boundary {
+      fill: none;
+      stroke: #fff;
+      stroke-width: 1;
+      stroke-linejoin: round;
+    }
+
+    .nation-boundary {
+      fill: none;
+      stroke: #333;
+      stroke-width: 0.5;
+      stroke-linejoin: round;
+    }
+
+    .region {
+      stroke: #fff;
+      stroke-width: 0.5;
+      stroke-linejoin: round;
+    }
+
+    /* Tooltip */
+    .tooltip {
+      position: absolute;
+      pointer-events: none;
+      background: rgba(255,255,255,0.95);
+      border: 1px solid #ccc;
+      border-radius: 4px;
+      padding: 6px 10px;
+      font-size: 12px;
+      line-height: 1.4;
+      box-shadow: 0 2px 6px rgba(0,0,0,0.12);
+      opacity: 0;
+      transition: opacity 0.15s;
+    }
+    .tooltip .label { font-weight: 600; }
+    .tooltip .group { color: #666; }
+
+    /* ISO Legend */
+    .iso-legend {
+      margin-top: 1rem;
+      display: grid;
+      grid-template-columns: repeat(5, 1fr);
+      gap: 8px 2rem;
+      max-width: 960px;
+    }
+    .iso-legend-item {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      font-size: 13px;
+      font-weight: 500;
+      color: #333;
+      white-space: nowrap;
+    }
+    .iso-legend-hatch {
+      grid-column: 1 / -1;
+      justify-self: start;
+      margin-top: 4px;
+    }
+    .iso-legend-swatch {
+      width: 16px;
+      height: 16px;
+      border-radius: 3px;
+      border: 1px solid rgba(0,0,0,0.15);
+    }
+  </style>
+</head>
+<body>
+  <div id="map"></div>
+  <div class="tooltip" id="tooltip"></div>
+  <div class="iso-legend" id="iso-legend"></div>
+
+  <script src="https://d3js.org/d3.v7.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/topojson-client@3"></script>
+  <script>
+    // ── Layout: extra side margins for labels ─────────────────────
+    const marginLeft = 180;
+    const marginRight = 180;
+    const mapWidth = 1100;
+    const mapHeight = 700;
+    const totalWidth = marginLeft + mapWidth + marginRight;
+    const totalHeight = mapHeight;
+
+    const svg = d3.select("#map")
+      .append("svg")
+      .attr("viewBox", [0, 0, totalWidth, totalHeight])
+      .attr("width", "100%")
+      .attr("height", "auto")
+      .attr("style", "max-width: 100%; height: auto;");
+
+    // Hatch patterns for SE and MW states
+    const defs = svg.append("defs");
+
+    // Diagonal hatch pattern
+    function addHatchPattern(id, color, spacing, strokeWidth) {
+      const pat = defs.append("pattern")
+        .attr("id", id)
+        .attr("patternUnits", "userSpaceOnUse")
+        .attr("width", spacing)
+        .attr("height", spacing)
+        .attr("patternTransform", "rotate(45)");
+      pat.append("line")
+        .attr("x1", 0).attr("y1", 0)
+        .attr("x2", 0).attr("y2", spacing)
+        .attr("stroke", color)
+        .attr("stroke-width", strokeWidth);
+    }
+
+    addHatchPattern("hatch-se", "#000", 6, 0.8);
+    addHatchPattern("hatch-mw", "#000", 6, 0.8);
+    addHatchPattern("hatch-ne", "#000", 6, 0.8);
+    addHatchPattern("hatch-ny", "#000", 6, 0.8);
+
+    // Group for the map content, offset by left margin
+    const mapG = svg.append("g")
+      .attr("transform", `translate(${marginLeft}, 0)`);
+
+    // FIPS codes for contiguous 48 states + DC only
+    const conusFips = new Set([
+      "01","04","05","06","08","09","10","11","12","13",
+      "16","17","18","19","20","21","22","23","24","25",
+      "26","27","28","29","30","31","32","33","34","35",
+      "36","37","38","39","40","41","42","44","45","46",
+      "47","48","49","50","51","53","54","55","56"
+    ]);
+
+    const projection = d3.geoAlbers()
+      .scale(1300)
+      .translate([mapWidth / 2, mapHeight / 2]);
+
+    const path = d3.geoPath().projection(projection);
+
+    // ── Colors per ISO ──────────────────────────────────────────
+    const isoColors = {
+      "PJM":   "#ea4236",
+      "CAISO": "#ff6d00",
+      "ERCOT":     "#33a854",
+      "MISO":      "#4185f5",
+      "SPP":       "#fcbc05",
+      "Southeast":     "#45bec6",
+      "Mountain West": "#ef9a9a",
+      "ISO-NE":        "#967200",
+      "NYISO":         "#7e57c2",
+      "NWPCC":         "#0a49b0",
+    };
+
+    // NWPCC states: FIPS codes (WA, OR, ID, MT)
+    const nwStates = new Set(["53", "41", "16", "30"]);
+
+    // Southeast states: FIPS -> label
+    const seStates = {
+      "01": "Alabama",
+      "13": "Georgia",
+      "12": "Florida",
+      "45": "South Carolina",
+      "37": "North Carolina",
+      "47": "Tennessee",
+    };
+
+    // Mountain West states: FIPS -> label
+    const mwStates = {
+      "04": "Arizona",
+      "32": "Nevada",
+      "49": "Utah",
+      "08": "Colorado",
+      "35": "New Mexico",
+      "56": "Wyoming",
+    };
+
+    // ISO-NE states: FIPS -> label
+    const neStates = {
+      "09": "Connecticut",
+      "23": "Maine",
+      "25": "Massachusetts",
+      "33": "New Hampshire",
+      "44": "Rhode Island",
+      "50": "Vermont",
+    };
+
+    // NYISO: FIPS -> label
+    const nyStates = {
+      "36": "New York",
+    };
+
+    // All hatched state groups
+    const hatchedGroups = { seStates, mwStates, neStates, nyStates };
+
+    // ── Tooltip ─────────────────────────────────────────────────
+    const tooltip = d3.select("#tooltip");
+
+    // ── Load data ───────────────────────────────────────────────
+    Promise.all([
+      d3.json("https://cdn.jsdelivr.net/npm/us-atlas@3/states-10m.json"),
+      d3.json("regions.geojson"),
+    ]).then(([us, regions]) => {
+
+      // --- Basemap ---
+      const states = topojson.feature(us, us.objects.states);
+      const conus = {
+        type: "FeatureCollection",
+        features: states.features.filter(d => conusFips.has(d.id))
+      };
+      const filteredGeometries = us.objects.states.geometries.filter(d => conusFips.has(d.id));
+      const filteredObjects = { ...us.objects.states, geometries: filteredGeometries };
+      const stateBorders = topojson.mesh(us, filteredObjects, (a, b) => a !== b);
+      const nationBorder = topojson.mesh(us, filteredObjects, (a, b) => a === b);
+
+      projection.fitSize([mapWidth, mapHeight], conus);
+
+      // Draw states (color SE states)
+      mapG.append("g")
+        .selectAll("path")
+        .data(conus.features)
+        .join("path")
+        .attr("class", "state")
+        .attr("d", path)
+        .attr("fill", d => {
+          if (seStates[d.id]) return isoColors["Southeast"];
+          if (mwStates[d.id]) return isoColors["Mountain West"];
+          if (neStates[d.id]) return isoColors["ISO-NE"];
+          if (nyStates[d.id]) return isoColors["NYISO"];
+          if (nwStates.has(d.id)) return isoColors["NWPCC"];
+          return "#f0f0f0";
+        });
+
+      // Hatch overlay for SE and MW states
+      mapG.append("g")
+        .selectAll("path")
+        .data(conus.features.filter(d => seStates[d.id]))
+        .join("path")
+        .attr("d", path)
+        .attr("fill", "url(#hatch-se)")
+        .attr("stroke", "none");
+
+      mapG.append("g")
+        .selectAll("path")
+        .data(conus.features.filter(d => mwStates[d.id]))
+        .join("path")
+        .attr("d", path)
+        .attr("fill", "url(#hatch-mw)")
+        .attr("stroke", "none");
+
+      mapG.append("g")
+        .selectAll("path")
+        .data(conus.features.filter(d => neStates[d.id]))
+        .join("path")
+        .attr("d", path)
+        .attr("fill", "url(#hatch-ne)")
+        .attr("stroke", "none");
+
+      mapG.append("g")
+        .selectAll("path")
+        .data(conus.features.filter(d => nyStates[d.id]))
+        .join("path")
+        .attr("d", path)
+        .attr("fill", "url(#hatch-ny)")
+        .attr("stroke", "none");
+
+      // Draw state boundaries
+      mapG.append("path")
+        .datum(stateBorders)
+        .attr("class", "state-boundary")
+        .attr("d", path);
+
+      // --- Region polygons ---
+      mapG.append("g")
+        .selectAll("path")
+        .data(regions.features)
+        .join("path")
+        .attr("class", "region")
+        .attr("d", path)
+        .attr("fill", d => isoColors[d.properties.group] || "#999")
+        .on("mouseenter", (event, d) => {
+          tooltip
+            .style("opacity", 1)
+            .html(`<span class="label">${d.properties.label}</span><br><span class="group">${d.properties.group}</span>`);
+        })
+        .on("mousemove", (event) => {
+          tooltip
+            .style("left", (event.pageX + 12) + "px")
+            .style("top", (event.pageY - 28) + "px");
+        })
+        .on("mouseleave", () => {
+          tooltip.style("opacity", 0);
+        });
+
+      // Draw nation boundary on top
+      mapG.append("path")
+        .datum(nationBorder)
+        .attr("class", "nation-boundary")
+        .attr("d", path);
+
+      // --- LSE / SE State Labels with right-angle elbow lines ---
+      // PJM + CAISO LSEs
+      const labelData = regions.features
+        .filter(f => f.properties.group === "PJM" || f.properties.group === "CAISO")
+        .map(f => {
+          const centroid = path.centroid(f);
+          return {
+            label: f.properties.label,
+            group: f.properties.group,
+            cx: centroid[0],
+            cy: centroid[1],
+          };
+        }).filter(d => !isNaN(d.cx) && !isNaN(d.cy));
+
+      // SE state labels from state features
+      const seLabels = conus.features
+        .filter(d => seStates[d.id])
+        .map(d => {
+          const centroid = path.centroid(d);
+          return {
+            label: seStates[d.id],
+            group: "Southeast",
+            cx: centroid[0],
+            cy: centroid[1],
+          };
+        }).filter(d => !isNaN(d.cx) && !isNaN(d.cy));
+
+      // Mountain West state labels
+      const mwLabels = conus.features
+        .filter(d => mwStates[d.id])
+        .map(d => {
+          const centroid = path.centroid(d);
+          return {
+            label: mwStates[d.id],
+            group: "Mountain West",
+            cx: centroid[0],
+            cy: centroid[1],
+          };
+        }).filter(d => !isNaN(d.cx) && !isNaN(d.cy));
+
+      // ISO-NE state labels
+      const neLabels = conus.features
+        .filter(d => neStates[d.id])
+        .map(d => {
+          const centroid = path.centroid(d);
+          return {
+            label: neStates[d.id],
+            group: "ISO-NE",
+            cx: centroid[0],
+            cy: centroid[1],
+          };
+        }).filter(d => !isNaN(d.cx) && !isNaN(d.cy));
+
+      // NYISO label
+      const nyLabels = conus.features
+        .filter(d => nyStates[d.id])
+        .map(d => {
+          const centroid = path.centroid(d);
+          return {
+            label: nyStates[d.id],
+            group: "NYISO",
+            cx: centroid[0],
+            cy: centroid[1],
+          };
+        }).filter(d => !isNaN(d.cx) && !isNaN(d.cy));
+
+      // LEFT side: CAISO, then Mountain West
+      const leftLabels = [
+        ...labelData.filter(d => d.group === "CAISO").sort((a, b) => a.cy - b.cy),
+        ...mwLabels.sort((a, b) => a.cy - b.cy),
+      ];
+
+      // RIGHT side: ISO-NE, NYISO at top, then PJM, then Southeast
+      const rightLabels = [
+        ...neLabels.sort((a, b) => a.cy - b.cy),
+        ...nyLabels,
+        ...labelData.filter(d => d.group === "PJM").sort((a, b) => a.cy - b.cy),
+        ...seLabels.sort((a, b) => a.cy - b.cy),
+      ];
+
+      const labelFontSize = 14;
+      const minGap = 18;
+
+      const groupGap = 30; // extra vertical space between groups on the same side
+
+      function placeLabels(labels) {
+        labels.forEach((d, i) => {
+          let y = d.cy;
+          if (i > 0) {
+            let gap = minGap;
+            // Add extra space when switching between groups
+            if (labels[i].group !== labels[i - 1].group) {
+              gap = groupGap;
+            }
+            y = Math.max(y, labels[i - 1].labelY + gap);
+          }
+          d.labelY = Math.max(12, Math.min(mapHeight - 12, y));
+        });
+      }
+
+      placeLabels(leftLabels);
+      placeLabels(rightLabels);
+
+      const labelLayer = svg.append("g");
+
+      function elbowPath(labelEdgeX, labelY, elbowX, cx, cy) {
+        if (Math.abs(labelY - cy) < 2) {
+          return `M${labelEdgeX},${labelY} L${cx},${cy}`;
+        }
+        return `M${labelEdgeX},${labelY} L${elbowX},${labelY} L${elbowX},${cy} L${cx},${cy}`;
+      }
+
+      // CAISO + Mountain West labels on the LEFT
+      const leftTextX = marginLeft - 10;
+      leftLabels.forEach((d, i) => {
+        const cx = marginLeft + d.cx;
+        const cy = d.cy;
+        const elbowX = marginLeft + 6 + i * 4;
+
+        labelLayer.append("path")
+          .attr("d", elbowPath(leftTextX + 4, d.labelY, elbowX, cx, cy))
+          .attr("fill", "none")
+          .attr("stroke", "#bbb")
+          .attr("stroke-width", 0.5);
+
+        labelLayer.append("text")
+          .attr("x", leftTextX)
+          .attr("y", d.labelY)
+          .attr("text-anchor", "end")
+          .attr("dominant-baseline", "middle")
+          .attr("font-size", labelFontSize)
+          .attr("font-family", "-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif")
+          .attr("fill", "#333")
+          .text(d.label);
+      });
+
+      // PJM + SE labels on the RIGHT
+      const rightTextX = marginLeft + mapWidth + 10;
+      rightLabels.forEach((d, i) => {
+        const cx = marginLeft + d.cx;
+        const cy = d.cy;
+        const elbowX = marginLeft + mapWidth - 6 - i * 4;
+
+        labelLayer.append("path")
+          .attr("d", elbowPath(rightTextX - 4, d.labelY, elbowX, cx, cy))
+          .attr("fill", "none")
+          .attr("stroke", "#bbb")
+          .attr("stroke-width", 0.5);
+
+        labelLayer.append("text")
+          .attr("x", rightTextX)
+          .attr("y", d.labelY)
+          .attr("text-anchor", "start")
+          .attr("dominant-baseline", "middle")
+          .attr("font-size", labelFontSize)
+          .attr("font-family", "-apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif")
+          .attr("fill", "#333")
+          .text(d.label);
+      });
+
+      // --- ISO Legend (below map) ---
+      const legendDiv = document.getElementById("iso-legend");
+      ["PJM", "CAISO", "ERCOT", "MISO", "SPP", "ISO-NE", "NYISO", "NWPCC", "Southeast", "Mountain West"].forEach(iso => {
+        const item = document.createElement("div");
+        item.className = "iso-legend-item";
+        item.innerHTML = `<span class="iso-legend-swatch" style="background:${isoColors[iso]};"></span>${iso}`;
+        legendDiv.appendChild(item);
+      });
+
+      // Hatch legend row
+      const hatchItem = document.createElement("div");
+      hatchItem.className = "iso-legend-item iso-legend-hatch";
+      hatchItem.innerHTML = `<svg width="16" height="16" style="flex-shrink:0;border-radius:3px;border:1px solid rgba(0,0,0,0.15);overflow:hidden;">` +
+        `<rect width="16" height="16" fill="#fff"/>` +
+        `<rect width="16" height="16" fill="url(#hatch-legend)"/>` +
+        `</svg>Secondary Source (EPRI)`;
+      legendDiv.appendChild(hatchItem);
+
+      // Add a hatch pattern usable by the legend (same as map hatches)
+      defs.append("pattern")
+        .attr("id", "hatch-legend")
+        .attr("patternUnits", "userSpaceOnUse")
+        .attr("width", 6)
+        .attr("height", 6)
+        .attr("patternTransform", "rotate(45)")
+        .append("line")
+        .attr("x1", 0).attr("y1", 0)
+        .attr("x2", 0).attr("y2", 6)
+        .attr("stroke", "#000")
+        .attr("stroke-width", 0.8);
+    });
+  </script>
+</body>
+</html>

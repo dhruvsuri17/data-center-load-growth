@@ -1,0 +1,13 @@
+# Dependencies
+node_modules/
+
+# Temp symlinks
+figures/Figure_2/regions.geojson
+
+# OS
+.DS_Store
+
+# Python
+__pycache__/
+*.pyc
+.venv/
